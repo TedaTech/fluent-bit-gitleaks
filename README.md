@@ -103,6 +103,14 @@ hits) and checks the output redacts exactly what native gitleaks redacts.
 Measured locally on fluent-bit 5.1.3, Apple M-series, `linux/arm64`. CI reruns
 the bench on `linux/amd64` runners; their numbers vary with the runner.
 
+A field reaches the gitleaks detector only when it contains one of the rules'
+keywords; the detector would skip every rule for it anyway. Short field values
+that came out clean are remembered (4096 per pass, cleared when full), so
+repeated pod metadata, audit annotations and route names are scanned once.
+`go test -bench RealisticMix` compares both against the unoptimized path on a
+record mix shaped like the platform's busiest streams (envoy access logs,
+kube-apiserver audit, klog controllers, forgejo, node kernel).
+
 ## Development
 
 ```sh

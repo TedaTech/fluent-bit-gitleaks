@@ -2,9 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/zricethezav/gitleaks/v8/config"
 )
 
 var (
@@ -179,5 +182,62 @@ func TestScrubUsesFieldNameAsContext(t *testing.T) {
 	out := string(s.Scrub("kube.test", []byte(`{"api_key":"`+apiSecret+`","msg":"login ok"}`)))
 	if strings.Contains(out, apiSecret) || !strings.Contains(out, `"api_key":"REDACTED:generic-api-key"`) {
 		t.Fatalf("got %s", out)
+	}
+}
+
+func TestNewScrubberKeepsDefaultRulesOnEveryCall(t *testing.T) {
+	for i := range 3 {
+		s, err := NewScrubber()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := scrubLog(t, s, "connecting with api_key="+apiSecret); strings.Contains(out, apiSecret) {
+			t.Fatalf("scrubber %d lost the default rules: %s", i, out)
+		}
+	}
+}
+
+func TestScrubRedactsSecretsInRepeatedValues(t *testing.T) {
+	s := scrubber(t)
+	for i := range 3 {
+		out := string(s.Scrub("kube.test", []byte(`{"pod":"api-7f9c","api_key":"`+apiSecret+`","log":"using credentials `+awsKey+`"}`)))
+		if strings.Contains(out, apiSecret) || strings.Contains(out, awsKey) {
+			t.Fatalf("pass %d: secret survived: %s", i, out)
+		}
+	}
+}
+
+func TestScrubRedactsSecretAfterSameTextWasClean(t *testing.T) {
+	s := scrubber(t)
+	clean := "x-request-id=5a758b02-1549-4732-b6f4-0448032a1ea1"
+	if out := scrubLog(t, s, clean); out != clean {
+		t.Fatalf("changed: %s", out)
+	}
+	if out := scrubLog(t, s, clean+" api_key="+apiSecret); strings.Contains(out, apiSecret) {
+		t.Fatalf("secret survived: %s", out)
+	}
+}
+
+func TestSecretKeywordTrieDisabledByKeywordlessRule(t *testing.T) {
+	cfg, err := secretRules()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secretKeywordTrie(cfg) == nil {
+		t.Fatal("shipped rules disable the keyword gate")
+	}
+	for name, rule := range map[string]config.Rule{
+		"regex without keywords":      {RuleID: "always", Regex: regexp.MustCompile(`sekrit-[0-9]+`)},
+		"path matching an empty path": {RuleID: "any-path", Path: regexp.MustCompile(`.*`), Regex: regexp.MustCompile(`sekrit-[0-9]+`)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			withRule := config.Config{Rules: map[string]config.Rule{rule.RuleID: rule}}
+			for id, r := range cfg.Rules {
+				withRule.Rules[id] = r
+			}
+			if secretKeywordTrie(withRule) != nil {
+				t.Fatal("keyword gate would skip a rule that runs on every text")
+			}
+		})
 	}
 }
