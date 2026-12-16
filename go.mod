@@ -4,7 +4,7 @@ go 1.27.1
 
 require (
 	github.com/BobuSumisu/aho-corasick v1.0.3
-	github.com/hoophq/alcatraz v0.22.0
+	github.com/hoophq/alcatraz v0.23.0
 	github.com/spf13/viper v1.21.0
 	github.com/zricethezav/gitleaks/v8 v8.30.1
 )
