@@ -7,7 +7,9 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"sync"
 
+	ahocorasick "github.com/BobuSumisu/aho-corasick"
 	"github.com/hoophq/alcatraz/analyzer"
 	"github.com/hoophq/alcatraz/anonymizer"
 	"github.com/hoophq/alcatraz/entities"
@@ -36,22 +38,60 @@ var piiOps = anonymizer.Config{PerEntity: map[string]anonymizer.Operator{
 	},
 }}
 
+const (
+	knownCleanCapacity  = 4096
+	knownCleanMaxLength = 256
+)
+
 type Scrubber struct {
-	d   *detect.Detector
-	pii *analyzer.Engine
+	d              *detect.Detector
+	secretKeywords *ahocorasick.Trie
+	pii            *analyzer.Engine
+	secretFree     *knownCleanTexts
+	piiFree        *knownCleanTexts
 }
 
-func NewScrubber() (*Scrubber, error) {
+type knownCleanTexts struct {
+	texts    map[string]struct{}
+	capacity int
+}
+
+func newKnownCleanTexts(capacity int) *knownCleanTexts {
+	return &knownCleanTexts{texts: map[string]struct{}{}, capacity: capacity}
+}
+
+func (k *knownCleanTexts) contains(text string) bool {
+	_, ok := k.texts[text]
+	return ok
+}
+
+func (k *knownCleanTexts) remember(text string) {
+	if k.capacity == 0 || len(text) > knownCleanMaxLength {
+		return
+	}
+	if len(k.texts) >= k.capacity {
+		clear(k.texts)
+	}
+	k.texts[text] = struct{}{}
+}
+
+var secretRules = sync.OnceValues(loadSecretRules)
+
+func loadSecretRules() (config.Config, error) {
 	v := viper.New()
 	v.SetConfigType("toml")
 	if err := v.ReadConfig(strings.NewReader(rules)); err != nil {
-		return nil, err
+		return config.Config{}, err
 	}
 	var vc config.ViperConfig
 	if err := v.Unmarshal(&vc); err != nil {
-		return nil, err
+		return config.Config{}, err
 	}
-	cfg, err := vc.Translate()
+	return vc.Translate()
+}
+
+func NewScrubber() (*Scrubber, error) {
+	cfg, err := secretRules()
 	if err != nil {
 		return nil, err
 	}
@@ -59,9 +99,29 @@ func NewScrubber() (*Scrubber, error) {
 	reg.Add("en", recognizers.Email())
 	reg.Add("en", recognizers.IP())
 	return &Scrubber{
-		d:   detect.NewDetector(cfg),
-		pii: analyzer.NewEngine(reg, []string{"en"}),
+		d:              detect.NewDetector(cfg),
+		secretKeywords: secretKeywordTrie(cfg),
+		pii:            analyzer.NewEngine(reg, []string{"en"}),
+		secretFree:     newKnownCleanTexts(knownCleanCapacity),
+		piiFree:        newKnownCleanTexts(knownCleanCapacity),
 	}, nil
+}
+
+func secretKeywordTrie(cfg config.Config) *ahocorasick.Trie {
+	var keywords []string
+	for _, r := range cfg.Rules {
+		if len(r.Keywords) == 0 && (r.Path == nil || r.Path.MatchString("")) {
+			return nil
+		}
+		for _, k := range r.Keywords {
+			keywords = append(keywords, strings.ToLower(k))
+		}
+	}
+	return ahocorasick.NewTrieBuilder().AddStrings(keywords).Build()
+}
+
+func (s *Scrubber) mayHoldSecret(text string) bool {
+	return s.secretKeywords == nil || s.secretKeywords.MatchFirstString(strings.ToLower(text)) != nil
 }
 
 func (s *Scrubber) Scrub(tag string, record []byte) []byte {
@@ -109,19 +169,33 @@ func (s *Scrubber) visit(tag, context string, e any) (any, bool) {
 
 func (s *Scrubber) redact(tag, context, str string) (string, bool) {
 	changed := false
-	for _, f := range s.d.DetectString(context + str) {
-		if f.Secret == "" {
-			continue
+	if text := context + str; !s.secretFree.contains(text) {
+		if out := s.redactSecrets(text, str); out != str {
+			str, changed = out, true
+		} else {
+			s.secretFree.remember(text)
 		}
-		str = strings.ReplaceAll(str, f.Secret, "REDACTED:"+f.RuleID)
-		changed = true
 	}
-	if piiTags.MatchString(tag) {
+	if piiTags.MatchString(tag) && !s.piiFree.contains(str) {
 		if out := s.redactPII(str); out != str {
 			str, changed = out, true
+		} else {
+			s.piiFree.remember(str)
 		}
 	}
 	return str, changed
+}
+
+func (s *Scrubber) redactSecrets(text, str string) string {
+	if !s.mayHoldSecret(text) {
+		return str
+	}
+	for _, f := range s.d.DetectString(text) {
+		if f.Secret != "" {
+			str = strings.ReplaceAll(str, f.Secret, "REDACTED:"+f.RuleID)
+		}
+	}
+	return str
 }
 
 func (s *Scrubber) redactPII(str string) string {
